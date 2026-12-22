@@ -44,7 +44,7 @@ RLBot-CUDA/
 │   ├── rlbot_adapter.py        # RLBot v5 packet -> bridge snapshot conversion
 │   ├── bot.py                  # GigaLearnBot(Bot) implementation
 │   └── export_checkpoint.py    # Export CLI module
-└── tests/                      # pytest suite (46 tests)
+└── tests/                      # pytest suite (58 tests)
 ```
 
 Sibling repositories (`GigaLearn-CUDA`, `RLGym-CUDA`, `RocketSim`,
@@ -85,20 +85,31 @@ pip install -e ".[rlbot]"
 
 ### 2. Load a checkpoint (directly or exported)
 
-The bot accepts either:
+The bot accepts any of:
 
 1. **A raw GigaLearn-CUDA checkpoint directory** (`TRAIN_STATE.json` +
    `POLICY.pt` [+ `SHARED_HEAD.pt`, `OBS_STAT.json`]) — loaded directly. This
-   was verified on `GigaLearn-CUDA/build/run4/ckpt` end-to-end.
-2. **A portable `.npz`** produced by:
+   was verified on `GigaLearn-CUDA/build/run4/ckpt` end-to-end, and supports
+   Phase 5A architectures (`silu`/`gelu`, variable widths, residual blocks).
+2. **A portable bridge `.npz`** produced by:
 
 ```powershell
 python export_checkpoint.py ..\GigaLearn-CUDA\build\run4\ckpt ..\exports\run4_policy.npz
+# equivalent option form: --input <dir-or-npz> --output <out.npz>
 ```
 
-The exporter validates topology, activation, LayerNorm, shapes, and optional
-critic; the resulting `.npz` holds the same float32 weights plus JSON metadata
-and needs no `torch` to load.
+3. **A Phase 5B BC policy `.npz`** (`format: "gigalearn-cuda-policy-npz"`,
+   `metadata` uint8 JSON + `policy.*` / optional `shared_head.*` arrays) — loaded
+   directly or re-exported to the portable bridge format with the same CLI:
+
+```powershell
+python export_checkpoint.py ..\GigaLearn-CUDA\bc_ckpt\policy.npz ..\exports\bc_policy.npz
+```
+
+The exporter accepts a raw directory, portable `.npz`, or BC `.npz`; it
+validates topology, activation, LayerNorm, residual, shapes, and optional
+critic; the resulting portable `.npz` holds the same float32 weights plus JSON
+metadata (including `residual`) and needs no `torch` to load.
 
 ### 3. Launch a match
 
@@ -233,7 +244,20 @@ same as `sample_masked_actions(..., deterministic=true)`.
   Linear(out))` per `src/models.cpp`, LayerNorm eps `1e-5`, TorchScript
   `Sequential` module indices in state-dict keys (e.g. `0,1,3,4,6` for 2 layers
   + LayerNorm + tanh). Supports `tanh`, `relu`, `leaky_relu` (slope 0.01),
-  `sigmoid`; optional `--shared-head` (`SHARED_HEAD.pt`); optional critic.
+  `sigmoid`, `silu` (`x * sigmoid(x)`), and `gelu` (exact erf formulation via a
+  vectorized Abramowitz & Stegun approximation, max erf error `<= 1.5e-7`,
+  matching `torch::nn::GELU()` within `< 1e-5`); optional `--shared-head`
+  (`SHARED_HEAD.pt`); optional critic.
+- **Residual blocks & variable widths (Phase 5A):** `residual=true` in
+  `TRAIN_STATE.json` wraps each hidden layer after the first whose input and
+  output width match as `ResidualBlock: y = x + Act(LayerNorm?(Linear(x)))`.
+  Its state-dict keys are `<idx>.linear.weight/bias` and optional
+  `<idx>.layer_norm.weight/bias` (one `Sequential` index per block); width-
+  changing layers and the first hidden layer stay plain
+  `Linear -> [LayerNorm] -> activation`. `policy_layer_sizes`,
+  `critic_layer_sizes`, and `shared_head_layers` may have arbitrary per-layer
+  widths. `TrainState` accepts `silu`/`gelu` and parses `residual` (default
+  `false` for legacy checkpoints), while tolerating extra Phase 5A/5B metadata.
 - **Raw LibTorch archive loading:** `POLICY.pt` saved by `torch::save(seq_, ...)`
   is a TorchScript zip (`<name>/data.pkl` + `<name>/data/<key>` raw storages).
   Our allow-listed unpickler + raw storage reader needs only NumPy. On the real
@@ -242,9 +266,18 @@ same as `sample_masked_actions(..., deterministic=true)`.
   forward matches a PyTorch reference to `< 1e-5` with identical argmax. If the
   fast parser ever fails, `torch.jit.load` is tried as an optional fallback.
 - **Portable `.npz`:** `__meta__` JSON (`format: "gigalearn-cuda-policy"`,
-  `format_version: 1`, full `TRAIN_STATE.json` metadata) plus
-  `policy.<idx>.weight/bias`, optional `shared_head.*` / `critic.*`, and
-  `obs_stat.{means,m2,count}`.
+  `format_version: 1`, full `TRAIN_STATE.json` metadata including `residual`)
+  plus `policy.<idx>.weight/bias` (or residual keys), optional `shared_head.*` /
+  `critic.*`, and `obs_stat.{means,m2,count}`. Legacy bundles without
+  `residual` load with `residual=false`.
+- **Phase 5B BC `.npz`:** `load_policy_npz_bundle` / `load_npz_bundle` /
+  `Policy.load` read `gigalearn-cuda-policy-npz` bundles (`metadata` uint8 JSON,
+  arrays `policy.<seq_key>` / optional `shared_head.<seq_key>` / `critic.*`,
+  optional `obs_stat.*`). Metadata accepts both `layer_norm`/`add_layer_norm`
+  and `shared_head`/`has_shared_head`; `hidden_dim`/`layers` are derived from
+  `policy_layer_sizes` when omitted; `activation`, layer sizes, residual,
+  shapes, and finite values are validated. `Policy` exposes `residual` and
+  `metadata` (plus `Policy.from_policy_npz`).
 - **`--normalize-obs`:** `OBS_STAT.json` stores `{"means": [...], "vars": [...],
   "count": N}` where **`vars` is actually the raw sum of squared deviations
   M2**, not variance (`BatchedWelfordStat::to_json`). Normalization matches
@@ -298,7 +331,7 @@ same as `sample_masked_actions(..., deterministic=true)`.
 python -m pytest -q
 ```
 
-Coverage (46 tests):
+Coverage (58 tests):
 
 - `tests/test_actions.py` — 90x8 table vs independent reference, exact anchor
   rows, mask counts/rules, parity mask cases, action→`Controls` mapping,
@@ -320,18 +353,25 @@ Coverage (46 tests):
   shared head + `OBS_STAT.json` checkpoint, portable `.npz` roundtrip, error
   handling, and real `build/run4/ckpt` load/export/torch cross-check (skipped
   only if the sibling checkpoint is absent).
+- `tests/test_phase5a_architecture.py` — `TrainState` parsing/validation of
+  `silu`/`gelu`, `residual`, variable dims and extra Phase 5A fields; synthetic
+  residual+SiLU/GELU+LayerNorm checkpoints in exact LibTorch key layout compared
+  to NumPy and PyTorch references (`< 1e-5`, torch tests skipped if missing);
+  shared head + critic residual parity; SiLU/GELU accuracy vs `math.erf`;
+  portable export/load metadata roundtrip incl. legacy bundles without
+  `residual`; Phase 5B BC `.npz` loading/parity/error cases; export CLI on raw,
+  portable, and BC `.npz` inputs (positional and `--input`/`--output`).
 - `tests/test_bot_cli_and_rlbot.py` — CLI/env parsing and optional real
   `rlbot` integration (real flatbuffer packet through `GigaLearnBot.get_output`,
   config parsing). Skipped parts depend on whether `rlbot` is installed.
 
 Observed in this workspace:
 
-- Python 3.14.7 without `rlbot`: **45 passed, 1 skipped** (RLBot integration).
-- Python 3.14.7 with `rlbot==2.0.0b58` on `PYTHONPATH`: **45 passed, 1 skipped**
-  (missing-rlbot CLI path). The real `rlbot` integration test passed,
-  including constructing `GigaLearnBot` and calling `get_output` with real
-  `rlbot.flat.GamePacket` objects and validating `rlbot.toml`/`dev.toml` with
-  `rlbot.config.load_match_config`.
+- Python 3.14.7 without `rlbot`: **57 passed, 1 skipped** (RLBot integration).
+- Python 3.14.7 with `rlbot==2.0.0b58` on `PYTHONPATH`: the same suite plus
+  the real `rlbot` integration test (constructing `GigaLearnBot`, calling
+  `get_output` with real `rlbot.flat.GamePacket` objects, and validating
+  `rlbot.toml`/`dev.toml` with `rlbot.config.load_match_config`).
 
 ---
 

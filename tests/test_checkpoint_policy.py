@@ -565,7 +565,7 @@ def test_error_handling(tmp_path: Path) -> None:
         with pytest.raises(CheckpointFormatError):
             TrainState.from_dict(bad, raw=True)
     with pytest.raises(CheckpointFormatError):
-        TrainState.from_dict({**good, "activation": "gelu"}, raw=True)
+        TrainState.from_dict({**good, "activation": "swish"}, raw=True)
     with pytest.raises(CheckpointFormatError):
         TrainState.from_dict({**good, "obs_dim": 108}, raw=True)
     with pytest.raises(CheckpointFormatError):

@@ -1,6 +1,6 @@
 """Checkpoint IO for GigaLearn-CUDA policy/critic checkpoints.
 
-Two formats are supported:
+Three formats are supported:
 
 1. **Raw GigaLearn-CUDA checkpoint directory** (``--save <dir>``): contains
    ``TRAIN_STATE.json``, ``POLICY.pt`` (LibTorch TorchScript archive written by
@@ -13,6 +13,13 @@ Two formats are supported:
    (``policy.<idx>.weight`` etc.) and optional observation statistics.  This is
    the recommended format for running the bot because it does not need
    ``torch`` and is not affected by LibTorch/PyTorch version differences.
+
+3. **Phase 5B BC policy ``.npz``** (``gigalearn-cuda-policy-npz``) written by
+   ``GigaLearn-CUDA/tools/imit/contracts.py:write_policy_npz``: uncompressed
+   ``.npz`` with ``policy.<seq_key>`` / optional ``shared_head.<seq_key>``
+   arrays and a ``metadata`` uint8 JSON blob.  :func:`load_policy_npz_bundle`
+   maps this metadata into :class:`TrainState` and strips the prefixes so the
+   same :class:`~rlbot_cuda_bridge.policy.Policy` loader handles it.
 
 The raw LibTorch archive is read directly from its zip container: the
 ``<name>/data.pkl`` pickle is decoded with a small allow-listed unpickler and
@@ -41,14 +48,19 @@ import numpy as np
 from .constants import cars_per_env_from_obs_dim
 
 __all__ = [
+    "BC_POLICY_NPZ_FORMAT",
+    "BC_POLICY_NPZ_VERSION",
     "CheckpointBundle",
     "CheckpointFormatError",
     "ObsStat",
     "PORTABLE_FORMAT",
     "PORTABLE_FORMAT_VERSION",
     "TrainState",
+    "VALID_ACTIVATIONS",
     "extract_libtorch_state_dict",
+    "load_npz_bundle",
     "load_obs_stat",
+    "load_policy_npz_bundle",
     "load_portable_bundle",
     "load_raw_bundle",
     "load_train_state",
@@ -58,12 +70,31 @@ __all__ = [
 
 PORTABLE_FORMAT = "gigalearn-cuda-policy"
 PORTABLE_FORMAT_VERSION = 1
+BC_POLICY_NPZ_FORMAT = "gigalearn-cuda-policy-npz"
+BC_POLICY_NPZ_VERSION = 1
 
-_VALID_ACTIVATIONS = ("relu", "leaky_relu", "sigmoid", "tanh")
+VALID_ACTIVATIONS = ("relu", "leaky_relu", "sigmoid", "tanh", "silu", "gelu")
+_VALID_ACTIVATIONS = VALID_ACTIVATIONS
 
 
 class CheckpointFormatError(ValueError):
     """Raised when a checkpoint is unreadable or inconsistent."""
+
+
+def _coerce_bool(value: Any, field: str) -> bool:
+    """Coerce JSON/npz boolean metadata strictly (true/false, 0/1)."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        if float(value) in (0.0, 1.0):
+            return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes"):
+            return True
+        if text in ("false", "0", "no"):
+            return False
+    raise CheckpointFormatError(f"invalid boolean metadata field '{field}': {value!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +119,7 @@ class TrainState:
     activation: str = "tanh"
     optim: str = "adam"
     add_layer_norm: bool = False
+    residual: bool = False
     has_shared_head: bool = False
     shared_head_layers: list[int] = field(default_factory=list)
     normalize_obs: bool = False
@@ -109,8 +141,9 @@ class TrainState:
             hidden_dim = int(require("hidden_dim"))
             layers = int(require("layers"))
             activation = str(require("activation")).lower()
-            add_layer_norm = bool(require("add_layer_norm"))
-            has_shared_head = bool(require("has_shared_head"))
+            add_layer_norm = _coerce_bool(require("add_layer_norm"), "add_layer_norm")
+            residual = _coerce_bool(data.get("residual", False), "residual")
+            has_shared_head = _coerce_bool(require("has_shared_head"), "has_shared_head")
             shared_head_layers = [int(v) for v in require("shared_head_layers")]
         except CheckpointFormatError:
             raise
@@ -134,8 +167,10 @@ class TrainState:
         total_goals = int(data.get("total_goals", 0))
         mode = str(data.get("mode", "unknown"))
         optim = str(data.get("optim", "unknown"))
-        normalize_obs = bool(data.get("normalize_obs", False))
-        normalize_rewards = bool(data.get("normalize_rewards", False))
+        normalize_obs = _coerce_bool(data.get("normalize_obs", False), "normalize_obs")
+        normalize_rewards = _coerce_bool(
+            data.get("normalize_rewards", False), "normalize_rewards"
+        )
 
         raw_policy_sizes = data.get("policy_layer_sizes")
         if raw_policy_sizes:
@@ -164,6 +199,7 @@ class TrainState:
             activation=activation,
             optim=optim,
             add_layer_norm=add_layer_norm,
+            residual=residual,
             has_shared_head=has_shared_head,
             shared_head_layers=shared_head_layers,
             normalize_obs=normalize_obs,
@@ -202,6 +238,10 @@ class TrainState:
             raise CheckpointFormatError(
                 f"invalid critic_layer_sizes: {self.critic_layer_sizes}"
             )
+        if not isinstance(self.residual, bool):
+            raise CheckpointFormatError(
+                f"residual must be a boolean, got {self.residual!r}"
+            )
         if self.activation not in _VALID_ACTIVATIONS:
             raise CheckpointFormatError(
                 f"unsupported activation '{self.activation}' "
@@ -235,6 +275,7 @@ class TrainState:
             "activation": self.activation,
             "optim": self.optim,
             "add_layer_norm": self.add_layer_norm,
+            "residual": self.residual,
             "has_shared_head": self.has_shared_head,
             "shared_head_layers": list(self.shared_head_layers),
             "normalize_obs": self.normalize_obs,
@@ -820,4 +861,280 @@ def load_portable_bundle(path: str | Path) -> CheckpointBundle:
         critic=critic or None,
         obs_stat=obs_stat,
         source=str(meta.get("source", "")),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 5B BC policy .npz (gigalearn-cuda-policy-npz)
+# ---------------------------------------------------------------------------
+def _decode_metadata_array(arr: Any, *, path: Path) -> Any:
+    array = np.asarray(arr)
+    if array.ndim == 0 and array.dtype.kind in ("S", "U"):
+        raw = array.item()
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+    elif array.dtype.kind in ("S", "U"):
+        parts = array.reshape(-1).tolist()
+        text = "".join(
+            part.decode("utf-8") if isinstance(part, bytes) else str(part)
+            for part in parts
+        )
+    else:
+        flat = array.reshape(-1)
+        if flat.size == 0:
+            raise CheckpointFormatError(f"policy bundle {path} has empty metadata")
+        if not np.issubdtype(flat.dtype, np.integer):
+            raise CheckpointFormatError(
+                f"policy bundle {path} metadata must be a uint8 JSON array"
+            )
+        if int(flat.min()) < 0 or int(flat.max()) > 255:
+            raise CheckpointFormatError(
+                f"policy bundle {path} metadata contains values outside uint8"
+            )
+        text = bytes(flat.astype(np.uint8).tolist()).decode("utf-8")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CheckpointFormatError(
+            f"policy bundle {path} metadata is not valid JSON: {exc}"
+        ) from exc
+
+
+def _normalize_bc_policy_metadata(
+    meta: Mapping[str, Any], *, path: Path
+) -> dict[str, Any]:
+    """Map Phase 5B BC metadata keys (``layer_norm``/``shared_head``) to TrainState."""
+    if not isinstance(meta, Mapping):
+        raise CheckpointFormatError(f"policy bundle {path} metadata must be a JSON object")
+    fmt = meta.get("format")
+    if fmt != BC_POLICY_NPZ_FORMAT:
+        raise CheckpointFormatError(
+            f"unsupported policy npz format {fmt!r} in {path} "
+            f"(expected {BC_POLICY_NPZ_FORMAT!r})"
+        )
+    if "version" in meta:
+        version = meta["version"]
+    elif "format_version" in meta:
+        version = meta["format_version"]
+    else:
+        raise CheckpointFormatError(f"policy bundle {path} metadata is missing 'version'")
+    try:
+        version_int = int(version)
+    except (TypeError, ValueError) as exc:
+        raise CheckpointFormatError(
+            f"invalid policy bundle version {version!r} in {path}"
+        ) from exc
+    if version_int != BC_POLICY_NPZ_VERSION:
+        raise CheckpointFormatError(
+            f"unsupported policy bundle version {version_int} in {path} "
+            f"(expected {BC_POLICY_NPZ_VERSION})"
+        )
+    if "add_output_layer" in meta:
+        add_output_layer = _coerce_bool(meta["add_output_layer"], "add_output_layer")
+        if not add_output_layer:
+            raise CheckpointFormatError(
+                f"policy bundle {path} has add_output_layer=false; "
+                "a runnable policy needs an output layer"
+            )
+
+    normalized: dict[str, Any] = dict(meta)
+    for key in ("obs_dim", "num_actions", "activation", "policy_layer_sizes"):
+        if key not in normalized:
+            raise CheckpointFormatError(
+                f"policy bundle {path} metadata is missing required field '{key}'"
+            )
+    raw_sizes = normalized["policy_layer_sizes"]
+    if not isinstance(raw_sizes, (list, tuple)) or not raw_sizes:
+        raise CheckpointFormatError(
+            f"policy bundle {path} has invalid policy_layer_sizes: {raw_sizes!r}"
+        )
+    try:
+        sizes = [int(v) for v in raw_sizes]
+    except (TypeError, ValueError) as exc:
+        raise CheckpointFormatError(
+            f"policy bundle {path} has invalid policy_layer_sizes: {raw_sizes!r}"
+        ) from exc
+    if any(w <= 0 for w in sizes):
+        raise CheckpointFormatError(
+            f"policy bundle {path} has invalid policy_layer_sizes: {sizes!r}"
+        )
+    normalized["policy_layer_sizes"] = sizes
+    if "hidden_dim" not in normalized:
+        normalized["hidden_dim"] = sizes[0]
+    if "layers" not in normalized:
+        normalized["layers"] = len(sizes)
+
+    def aliased_bool(canonical: str, alias: str) -> Optional[bool]:
+        has_canonical = canonical in normalized
+        has_alias = alias in normalized
+        if has_canonical and has_alias:
+            c_val = _coerce_bool(normalized[canonical], canonical)
+            a_val = _coerce_bool(normalized[alias], alias)
+            if c_val != a_val:
+                raise CheckpointFormatError(
+                    f"policy bundle {path} has conflicting '{canonical}'={c_val} "
+                    f"and '{alias}'={a_val}"
+                )
+            return c_val
+        if has_canonical:
+            return _coerce_bool(normalized[canonical], canonical)
+        if has_alias:
+            return _coerce_bool(normalized[alias], alias)
+        return None
+
+    layer_norm = aliased_bool("add_layer_norm", "layer_norm")
+    normalized["add_layer_norm"] = False if layer_norm is None else layer_norm
+    if "layer_norm" in normalized:
+        normalized["layer_norm"] = normalized["add_layer_norm"]
+
+    shared = aliased_bool("has_shared_head", "shared_head")
+    normalized["has_shared_head"] = False if shared is None else shared
+    if "shared_head" in normalized:
+        normalized["shared_head"] = normalized["has_shared_head"]
+
+    if "shared_head_layers" not in normalized or normalized["shared_head_layers"] is None:
+        normalized["shared_head_layers"] = []
+    if "residual" not in normalized:
+        normalized["residual"] = False
+    normalized.setdefault("mode", "unknown")
+    normalized.setdefault("normalize_obs", False)
+    normalized.setdefault("normalize_rewards", False)
+    if not normalized.get("critic_layer_sizes"):
+        normalized["critic_layer_sizes"] = list(sizes)
+    return normalized
+
+
+def load_policy_npz_bundle(path: str | Path) -> CheckpointBundle:
+    """Read a Phase 5B BC ``gigalearn-cuda-policy-npz`` bundle.
+
+    Arrays ``policy.<key>`` / optional ``shared_head.<key>`` / optional
+    ``critic.<key>`` mirror the LibTorch ``Sequential`` state-dict keys; the
+    ``metadata`` uint8 JSON array is validated and mapped into a
+    :class:`TrainState`.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise CheckpointFormatError(f"policy npz bundle not found: {p}")
+    try:
+        with np.load(p, allow_pickle=False) as npz:
+            keys = list(npz.files)
+            if "metadata" not in keys:
+                raise CheckpointFormatError(f"policy bundle {p} has no 'metadata' entry")
+            meta_obj = _decode_metadata_array(npz["metadata"], path=p)
+            meta = _normalize_bc_policy_metadata(meta_obj, path=p)
+            state = TrainState.from_dict(meta, raw=False)
+
+            policy: dict[str, np.ndarray] = {}
+            shared_head: dict[str, np.ndarray] = {}
+            critic: dict[str, np.ndarray] = {}
+            obs_values: dict[str, np.ndarray] = {}
+            known_obs = ("obs_stat.means", "obs_stat.m2", "obs_stat.count")
+            for key in keys:
+                if key == "metadata":
+                    continue
+                if key in known_obs:
+                    obs_values[key] = np.array(npz[key], copy=True)
+                    continue
+                value = np.array(npz[key], copy=True)
+                if key.startswith("policy."):
+                    target = policy
+                    name = key[len("policy.") :]
+                elif key.startswith("shared_head."):
+                    target = shared_head
+                    name = key[len("shared_head.") :]
+                elif key.startswith("critic."):
+                    target = critic
+                    name = key[len("critic.") :]
+                else:
+                    raise CheckpointFormatError(
+                        f"policy bundle {p} contains unexpected array entry '{key}'"
+                    )
+                if not name:
+                    raise CheckpointFormatError(
+                        f"policy bundle {p} has invalid array key '{key}'"
+                    )
+                try:
+                    arr = value.astype(np.float32, copy=False)
+                except (TypeError, ValueError) as exc:
+                    raise CheckpointFormatError(
+                        f"policy bundle {p}: array '{key}' is not numeric: {exc}"
+                    ) from exc
+                if not np.all(np.isfinite(arr)):
+                    raise CheckpointFormatError(
+                        f"policy bundle {p}: weight '{key}' contains non-finite values"
+                    )
+                target[name] = np.ascontiguousarray(arr, dtype=np.float32)
+    except CheckpointFormatError:
+        raise
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise CheckpointFormatError(f"failed to read policy npz bundle {p}: {exc}") from exc
+
+    if not policy:
+        raise CheckpointFormatError(f"policy npz bundle {p} contains no policy.* weights")
+    if not state.has_shared_head:
+        if shared_head:
+            raise CheckpointFormatError(
+                f"policy bundle {p} contains shared_head.* arrays but metadata "
+                "shared_head=false"
+            )
+        shared_head_out: Optional[dict[str, np.ndarray]] = None
+    else:
+        if not shared_head:
+            raise CheckpointFormatError(
+                f"policy bundle {p} declares shared_head=true but has no "
+                "shared_head.* arrays"
+            )
+        shared_head_out = shared_head
+
+    obs_stat: Optional[ObsStat] = None
+    if obs_values:
+        if len(obs_values) != 3:
+            raise CheckpointFormatError(
+                f"incomplete obs_stat arrays in policy bundle {p}: {sorted(obs_values)}"
+            )
+        try:
+            obs_stat = ObsStat(
+                means=np.asarray(obs_values["obs_stat.means"], dtype=np.float64),
+                m2=np.asarray(obs_values["obs_stat.m2"], dtype=np.float64),
+                count=int(np.asarray(obs_values["obs_stat.count"]).item()),
+            )
+        except (TypeError, ValueError) as exc:
+            raise CheckpointFormatError(
+                f"invalid obs_stat arrays in policy bundle {p}: {exc}"
+            ) from exc
+    if state.normalize_obs and obs_stat is None:
+        raise CheckpointFormatError(
+            f"policy bundle {p} is marked normalize_obs but has no obs_stat.* arrays"
+        )
+    if obs_stat is not None and obs_stat.dim != state.obs_dim:
+        raise CheckpointFormatError(
+            f"policy bundle {p} obs_stat dim {obs_stat.dim} != obs_dim {state.obs_dim}"
+        )
+
+    return CheckpointBundle(
+        state=state,
+        policy=policy,
+        shared_head=shared_head_out,
+        critic=critic or None,
+        obs_stat=obs_stat,
+        source=str(p.resolve()),
+    )
+
+
+def load_npz_bundle(path: str | Path) -> CheckpointBundle:
+    """Auto-detect a portable bridge bundle or a Phase 5B BC policy ``.npz``."""
+    p = Path(path)
+    if not p.is_file():
+        raise CheckpointFormatError(f"checkpoint file not found: {p}")
+    try:
+        with np.load(p, allow_pickle=False) as npz:
+            keys = set(npz.files)
+    except (OSError, ValueError) as exc:
+        raise CheckpointFormatError(f"not a readable .npz checkpoint: {p} ({exc})") from exc
+    if "__meta__" in keys:
+        return load_portable_bundle(p)
+    if "metadata" in keys:
+        return load_policy_npz_bundle(p)
+    raise CheckpointFormatError(
+        f"unrecognized .npz checkpoint {p}: expected '__meta__' (portable bridge bundle) "
+        "or 'metadata' (Phase 5B BC policy bundle)"
     )

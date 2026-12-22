@@ -5,10 +5,19 @@ Architecture matches ``Model`` in ``GigaLearn-CUDA/src/models.cpp``:
 ``Sequential(Linear(in, h0) -> [LayerNorm(h0)] -> activation -> ... -> Linear(last, out))``
 
 with ``LayerNorm`` eps ``1e-5`` (PyTorch default), ``LeakyReLU`` negative
-slope ``0.01`` (PyTorch default), and the TorchScript ``Sequential`` module
-indices stored in state-dict keys (for a 2-layer LayerNorm checkpoint:
-``0.*`` Linear, ``1.*`` LayerNorm, ``3.*`` Linear, ``4.*`` LayerNorm, ``6.*``
-output Linear; activations occupy the skipped indices).
+slope ``0.01`` (PyTorch default), activations ``tanh``, ``relu``,
+``leaky_relu``, ``sigmoid``, ``silu`` and ``gelu`` (exact erf formulation), and
+the TorchScript ``Sequential`` module indices stored in state-dict keys (for a
+2-layer LayerNorm checkpoint: ``0.*`` Linear, ``1.*`` LayerNorm, ``3.*`` Linear,
+``4.*`` LayerNorm, ``6.*`` output Linear; activations occupy the skipped
+indices).
+
+With ``residual=true`` (Phase 5A ``--residual``), any hidden layer after the
+first whose input width equals its output width is a ``ResidualBlock``:
+``y = x + Act(LayerNorm?(Linear(x)))``.  Its state-dict keys are
+``<idx>.linear.weight/bias`` and optional ``<idx>.layer_norm.weight/bias``; it
+consumes a single ``Sequential`` index.  Layers with different input/output
+width stay plain ``Linear -> [LayerNorm] -> activation`` modules.
 
 Optional ``shared_head`` (``has_shared_head`` in ``TRAIN_STATE.json``) is a
 backbone MLP without output layer placed before the policy and critic heads.
@@ -23,10 +32,12 @@ import numpy as np
 
 from .actions import ACTIONS, select_action
 from .checkpoint import (
+    VALID_ACTIVATIONS,
     CheckpointBundle,
     CheckpointFormatError,
     ObsStat,
-    load_portable_bundle,
+    load_npz_bundle,
+    load_policy_npz_bundle,
     load_raw_bundle,
     save_portable_bundle,
 )
@@ -36,10 +47,41 @@ __all__ = ["MLP", "Policy", "PolicyLoadError"]
 
 _LAYERNORM_EPS = 1e-5
 _LEAKY_RELU_SLOPE = 0.01
+_INV_SQRT2 = 0.70710678118654752440
+# Abramowitz & Stegun 7.1.26 erf approximation (max abs error <= 1.5e-7).
+_ERF_P = 0.3275911
+_ERF_COEFFS = (
+    0.254829592,
+    -0.284496736,
+    1.421413741,
+    -1.453152027,
+    1.061405429,
+)
 
 
 class PolicyLoadError(CheckpointFormatError):
     """Raised when a checkpoint cannot be turned into a runnable policy."""
+
+
+def _sigmoid64(x64: np.ndarray) -> np.ndarray:
+    # Numerically stable sigmoid in float64.
+    out = np.empty_like(x64)
+    pos = x64 >= 0.0
+    out[pos] = 1.0 / (1.0 + np.exp(-x64[pos]))
+    exp_x = np.exp(x64[~pos])
+    out[~pos] = exp_x / (1.0 + exp_x)
+    return out
+
+
+def _erf64(x64: np.ndarray) -> np.ndarray:
+    """Vectorized erf matching ``torch.erf`` / ``math.erf`` to <= 1.5e-7."""
+    z = np.abs(x64)
+    t = 1.0 / (1.0 + _ERF_P * z)
+    poly = _ERF_COEFFS[4]
+    for coeff in (_ERF_COEFFS[3], _ERF_COEFFS[2], _ERF_COEFFS[1], _ERF_COEFFS[0]):
+        poly = poly * t + coeff
+    erf_abs = 1.0 - poly * t * np.exp(-(z * z))
+    return np.copysign(erf_abs, x64)
 
 
 def _apply_activation(x: np.ndarray, activation: str) -> np.ndarray:
@@ -52,13 +94,14 @@ def _apply_activation(x: np.ndarray, activation: str) -> np.ndarray:
             np.float32, copy=False
         )
     if activation == "sigmoid":
+        return _sigmoid64(x.astype(np.float64)).astype(np.float32)
+    if activation == "silu":
         x64 = x.astype(np.float64)
-        # Numerically stable sigmoid.
-        out = np.empty_like(x64)
-        pos = x64 >= 0.0
-        out[pos] = 1.0 / (1.0 + np.exp(-x64[pos]))
-        exp_x = np.exp(x64[~pos])
-        out[~pos] = exp_x / (1.0 + exp_x)
+        return (x64 * _sigmoid64(x64)).astype(np.float32)
+    if activation == "gelu":
+        # GigaLearn uses torch::nn::GELU() default (exact erf formulation).
+        x64 = x.astype(np.float64)
+        out = 0.5 * x64 * (1.0 + _erf64(x64 * _INV_SQRT2))
         return out.astype(np.float32)
     raise PolicyLoadError(f"unsupported activation '{activation}'")
 
@@ -92,6 +135,26 @@ class _LayerNorm:
         return (normed * self.weight + self.bias).astype(np.float32, copy=False)
 
 
+class _ResidualBlock:
+    """``y = x + Act(LayerNorm?(Linear(x)))`` (``ResidualBlockImpl`` parity)."""
+
+    __slots__ = ("linear", "layer_norm", "activation")
+
+    def __init__(
+        self, linear: _Linear, layer_norm: Optional[_LayerNorm], activation: str
+    ) -> None:
+        self.linear = linear
+        self.layer_norm = layer_norm
+        self.activation = activation
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        out = self.linear(x)
+        if self.layer_norm is not None:
+            out = self.layer_norm(out)
+        out = _apply_activation(out, self.activation)
+        return (x + out).astype(np.float32, copy=False)
+
+
 class MLP:
     """Sequential MLP matching a GigaLearn-CUDA ``Model::seq_``."""
 
@@ -106,6 +169,7 @@ class MLP:
         add_layer_norm: bool,
         add_output_layer: bool,
         state_dict: dict[str, np.ndarray],
+        residual: bool = False,
     ) -> None:
         self._ops = list(ops)
         self.input_dim = int(input_dim)
@@ -114,6 +178,7 @@ class MLP:
         self.activation = activation
         self.add_layer_norm = bool(add_layer_norm)
         self.add_output_layer = bool(add_output_layer)
+        self.residual = bool(residual)
         self.state_dict = state_dict
 
     def forward(self, x: Any) -> np.ndarray:
@@ -133,7 +198,7 @@ class MLP:
         return (
             f"MLP(input={self.input_dim}, output={self.output_dim}, "
             f"layers={self.layer_sizes}, activation={self.activation!r}, "
-            f"layer_norm={self.add_layer_norm})"
+            f"layer_norm={self.add_layer_norm}, residual={self.residual})"
         )
 
     @classmethod
@@ -147,10 +212,16 @@ class MLP:
         activation: str,
         add_layer_norm: bool,
         add_output_layer: bool = True,
+        residual: bool = False,
         name: str = "model",
     ) -> "MLP":
         if input_dim <= 0:
             raise PolicyLoadError(f"{name}: input_dim must be > 0, got {input_dim}")
+        if activation not in VALID_ACTIVATIONS:
+            raise PolicyLoadError(
+                f"{name}: unsupported activation '{activation}' "
+                f"(expected one of {VALID_ACTIVATIONS})"
+            )
         widths = [int(w) for w in layer_sizes]
         if not widths or any(w <= 0 for w in widths):
             raise PolicyLoadError(f"{name}: invalid layer_sizes {widths!r}")
@@ -188,16 +259,28 @@ class MLP:
 
         idx = 0
         prev_width = input_dim
-        for width in widths:
-            add_linear(idx, width, prev_width)
-            idx += 1
-            if add_layer_norm:
-                ln_weight = take_param(idx, "weight", (width,))
-                ln_bias = take_param(idx, "bias", (width,))
-                ops.append(_LayerNorm(ln_weight, ln_bias))
+        for layer_idx, width in enumerate(widths):
+            use_skip = bool(residual) and layer_idx > 0 and prev_width == width
+            if use_skip:
+                weight = take_param(idx, "linear.weight", (width, prev_width))
+                bias = take_param(idx, "linear.bias", (width,))
+                layer_norm: Optional[_LayerNorm] = None
+                if add_layer_norm:
+                    ln_weight = take_param(idx, "layer_norm.weight", (width,))
+                    ln_bias = take_param(idx, "layer_norm.bias", (width,))
+                    layer_norm = _LayerNorm(ln_weight, ln_bias)
+                ops.append(_ResidualBlock(_Linear(weight, bias), layer_norm, activation))
                 idx += 1
-            ops.append(lambda arr, _act=activation: _apply_activation(arr, _act))
-            idx += 1
+            else:
+                add_linear(idx, width, prev_width)
+                idx += 1
+                if add_layer_norm:
+                    ln_weight = take_param(idx, "weight", (width,))
+                    ln_bias = take_param(idx, "bias", (width,))
+                    ops.append(_LayerNorm(ln_weight, ln_bias))
+                    idx += 1
+                ops.append(lambda arr, _act=activation: _apply_activation(arr, _act))
+                idx += 1
             prev_width = width
         if add_output_layer:
             add_linear(idx, final_out, prev_width)
@@ -208,7 +291,7 @@ class MLP:
             raise PolicyLoadError(
                 f"{name}: unexpected extra parameters in checkpoint for "
                 f"layer_sizes={widths}, add_layer_norm={add_layer_norm}, "
-                f"add_output_layer={add_output_layer}: {extra}"
+                f"residual={bool(residual)}, add_output_layer={add_output_layer}: {extra}"
             )
         return cls(
             ops,
@@ -219,6 +302,7 @@ class MLP:
             add_layer_norm=add_layer_norm,
             add_output_layer=add_output_layer,
             state_dict=saved,
+            residual=residual,
         )
 
 
@@ -261,6 +345,15 @@ class Policy:
     def uses_obs_normalization(self) -> bool:
         return bool(self.state.normalize_obs)
 
+    @property
+    def residual(self) -> bool:
+        return bool(self.state.residual)
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Device-independent metadata (``TrainState.to_dict()``)."""
+        return self.state.to_dict()
+
     def describe(self) -> str:
         st = self.state
         norm = "on" if st.normalize_obs else "off"
@@ -268,7 +361,7 @@ class Policy:
         return (
             f"Policy(obs_dim={st.obs_dim}, actions={st.num_actions}, mode={st.mode}, "
             f"layers={st.policy_layer_sizes}, activation={st.activation}, "
-            f"layer_norm={st.add_layer_norm}{head}, obs_norm={norm}, "
+            f"layer_norm={st.add_layer_norm}, residual={st.residual}{head}, obs_norm={norm}, "
             f"update={st.update}, steps={st.global_steps}, source={self.source!r})"
         )
 
@@ -377,6 +470,7 @@ class Policy:
                 activation=state.activation,
                 add_layer_norm=state.add_layer_norm,
                 add_output_layer=False,
+                residual=state.residual,
                 name="shared_head",
             )
             head_dim = int(state.shared_head_layers[-1])
@@ -393,6 +487,7 @@ class Policy:
             activation=state.activation,
             add_layer_norm=state.add_layer_norm,
             add_output_layer=True,
+            residual=state.residual,
             name="policy",
         )
 
@@ -407,6 +502,7 @@ class Policy:
                 activation=state.activation,
                 add_layer_norm=state.add_layer_norm,
                 add_output_layer=True,
+                residual=state.residual,
                 name="critic",
             )
 
@@ -445,12 +541,17 @@ class Policy:
 
     @classmethod
     def from_portable(cls, npz_path: str | Path) -> "Policy":
-        """Load from an exported portable ``.npz`` file."""
-        return cls.from_bundle(load_portable_bundle(npz_path))
+        """Load from a portable bridge ``.npz`` or a Phase 5B BC policy ``.npz``."""
+        return cls.from_bundle(load_npz_bundle(npz_path))
+
+    @classmethod
+    def from_policy_npz(cls, npz_path: str | Path) -> "Policy":
+        """Load from a Phase 5B BC ``gigalearn-cuda-policy-npz`` bundle."""
+        return cls.from_bundle(load_policy_npz_bundle(npz_path))
 
     @classmethod
     def load(cls, path: str | Path) -> "Policy":
-        """Auto-detect raw checkpoint directory vs portable ``.npz`` file."""
+        """Auto-detect raw checkpoint dir, portable ``.npz`` or BC policy ``.npz``."""
         p = Path(path)
         if p.is_dir():
             return cls.from_raw_checkpoint(p)
