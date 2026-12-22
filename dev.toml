@@ -1,0 +1,27 @@
+#:schema https://rlbot.org/schemas/match.json
+[rlbot]
+launcher = "Steam"
+# Development match config: RLBot will NOT launch the bot for you.
+# Start it yourself in another terminal (see README):
+#   $env:RLBOT_AGENT_ID = "gigalearn-cuda/ppo_bot"
+#   python bot.py
+auto_start_agents = false
+wait_for_agents = false
+
+[match]
+game_mode = "Soccer"
+game_map_upk = "Stadium_P"
+skip_replays = true
+enable_rendering = false
+enable_state_setting = true
+
+[mutators]
+match_length = "Unlimited"
+
+[[cars]]
+type = "Human"
+team = "Blue"
+
+[[cars]]
+config_file = "bot.toml"
+team = "Orange"

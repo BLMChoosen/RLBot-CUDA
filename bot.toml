@@ -1,0 +1,28 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+# Display name shown in RLBot.
+name = "GigaLearn-CUDA PPO"
+# Working directory for the bot process (relative to this file).
+root_dir = ""
+# Command RLBot runs to start the bot (update to your venv's python if needed).
+run_command = "python bot.py"
+run_command_linux = "python3 bot.py"
+# Must be unique and match the agent id passed to Bot(...) in bot.py
+# (RLBot also exports RLBOT_AGENT_ID when spawning the process).
+agent_id = "gigalearn-cuda/ppo_bot"
+
+# Environment variables passed to the bot process.
+# Point GIGALEARN_CKPT at a raw GigaLearn-CUDA checkpoint directory or an
+# exported portable .npz file. Relative paths resolve from root_dir above.
+[settings.environment]
+GIGALEARN_CKPT = "../GigaLearn-CUDA/build/run4/ckpt"
+# Physics frames per discrete action; match the trainer's --tick-skip (default 8).
+GIGALEARN_ACTION_REPEAT = "8"
+
+[details]
+description = "Plays Rocket League 1v1 using a GigaLearn-CUDA PPO checkpoint."
+fun_fact = "Inference runs in NumPy directly from the native LibTorch checkpoint."
+source_link = ""
+developer = "GigaLearn-CUDA"
+language = "Python"
+tags = ["1v1"]
